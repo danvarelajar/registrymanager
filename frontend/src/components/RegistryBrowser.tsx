@@ -24,6 +24,7 @@ export function RegistryBrowser() {
   const [notice, setNotice] = useState<string | null>(null);
   const [newRepo, setNewRepo] = useState('');
   const [adding, setAdding] = useState(false);
+  const [addedRepo, setAddedRepo] = useState<string | null>(null);
   const [checkingTag, setCheckingTag] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingDelete | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -71,15 +72,24 @@ export function RegistryBrowser() {
     }
   }, []);
 
-  const toggleRepo = (repo: string) => {
-    if (!selected) return;
-    const next = expandedRepo === repo ? null : repo;
-    view.current.repo = next;
-    setExpandedRepo(next);
+  const showRepo = (registryId: string, repo: string | null) => {
+    view.current.repo = repo;
+    setExpandedRepo(repo);
     setTags(null);
     setError(null);
-    if (next) loadTags(selected, next);
+    if (repo) loadTags(registryId, repo);
   };
+
+  const toggleRepo = (repo: string) => {
+    if (selected) showRepo(selected, expandedRepo === repo ? null : repo);
+  };
+
+  // Bring a repository that was just added into view once its row exists.
+  useEffect(() => {
+    if (!addedRepo) return;
+    document.getElementById(`repo-${addedRepo}`)?.scrollIntoView({ block: 'nearest' });
+    setAddedRepo(null);
+  }, [addedRepo]);
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -87,11 +97,15 @@ export function RegistryBrowser() {
     const registryId = selected;
     setAdding(true);
     setError(null);
+    setNotice(null);
     try {
       const repo = await addRepository(registryId, newRepo);
       if (view.current.registry !== registryId) return;
       setCatalog((c) => c && { ...c, repositories: [...new Set([...c.repositories, repo])].sort() });
       setNewRepo('');
+      setNotice(catalog?.repositories.includes(repo) ? `${repo} is already in the list.` : `Added ${repo} to the list.`);
+      showRepo(registryId, repo);
+      setAddedRepo(repo);
     } catch (err) {
       if (view.current.registry === registryId) setError(messageOf(err, 'Failed to add repository'));
     } finally {
@@ -177,16 +191,20 @@ export function RegistryBrowser() {
 
       {catalog?.partial && (
         <div className="space-y-3 rounded-xl border border-surface-800 bg-surface-900 p-4">
-          <p className="text-sm text-slate-400">
-            OCIR doesn't let this docker login list every repository. These come from your scanned images, earlier
-            pushes and any you add here.
-          </p>
+          <div>
+            <h3 className="text-sm font-medium text-surface-200">Add a missing repository</h3>
+            <p className="mt-1 text-sm text-slate-400">
+              OCIR doesn't let this docker login list every repository, so the list below only has ones this app knows
+              from scans and pushes. If one is missing, enter its exact name. It must already exist in OCIR; this
+              doesn't create it.
+            </p>
+          </div>
           <form onSubmit={handleAdd} className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-sm text-slate-400">{catalog.namespace}/</span>
             <input
               value={newRepo}
               onChange={(e) => setNewRepo(e.target.value)}
-              placeholder="Repository name, e.g. webui"
+              placeholder="Exact name, e.g. team/my-image"
               aria-label="Repository name"
               className="min-w-48 flex-1 rounded-lg border border-surface-800 bg-surface-950 px-3 py-2 text-sm text-surface-200 placeholder:text-slate-500"
             />
@@ -195,7 +213,7 @@ export function RegistryBrowser() {
               disabled={adding || !newRepo.trim()}
               className="rounded-lg bg-accent-600 px-4 py-2 text-sm font-medium text-white hover:bg-accent-500 disabled:opacity-50"
             >
-              {adding ? 'Adding…' : 'Add'}
+              {adding ? 'Checking…' : 'Add to list'}
             </button>
           </form>
         </div>
@@ -213,7 +231,7 @@ export function RegistryBrowser() {
             ) : (
               <div className="divide-y divide-surface-800">
                 {repos.map((repo) => (
-                  <div key={repo}>
+                  <div key={repo} id={`repo-${repo}`}>
                     <button
                       onClick={() => toggleRepo(repo)}
                       aria-expanded={expandedRepo === repo}
