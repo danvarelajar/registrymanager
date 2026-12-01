@@ -60,6 +60,7 @@ async function readManifestJson(filePath) {
     let offset = 0;
     let pax = null;
     let longName = null;
+    const blobSizes = {};
 
     while (offset + BLOCK <= fileSize) {
       const header = await readAt(fh, BLOCK, offset);
@@ -93,8 +94,10 @@ async function readManifestJson(filePath) {
 
       if (name.replace(/^\.\//, '') === 'manifest.json') {
         if (size > MAX_MANIFEST_BYTES) throw new Error('manifest.json is unexpectedly large');
-        return readAt(fh, size, dataStart);
+        return { raw: await readAt(fh, size, dataStart), blobSizes };
       }
+      const blob = name.match(/^(?:\.\/)?blobs\/sha256\/([0-9a-f]{64})$/);
+      if (blob) blobSizes[blob[1]] = size;
       offset = dataStart + Math.ceil(size / BLOCK) * BLOCK;
     }
     return null;
@@ -104,8 +107,9 @@ async function readManifestJson(filePath) {
 }
 
 export async function parseTarManifest(filePath) {
-  const raw = await readManifestJson(filePath);
-  if (!raw) throw new Error('No manifest found in tar');
+  const found = await readManifestJson(filePath);
+  if (!found) throw new Error('No manifest found in tar');
+  const { raw, blobSizes } = found;
 
   let manifestData;
   try {
@@ -128,10 +132,19 @@ export async function parseTarManifest(filePath) {
   const tag = colonIdx >= 0 ? repoTag.slice(colonIdx + 1) : 'latest';
   const repoPart = colonIdx >= 0 ? repoTag.slice(0, colonIdx) : repoTag;
   const component = repoPart.split('/').pop() || repoPart;
+
+  // Layer digest -> bytes, for upload progress. Empty for tars that do not use the blobs/ layout.
+  const layerSizes = {};
+  for (const layer of first.Layers || []) {
+    const digest = String(layer).split('/').pop();
+    if (blobSizes[digest] != null) layerSizes[digest] = blobSizes[digest];
+  }
+
   return {
     component,
     tag,
     fullRepoTag: `${component}:${tag}`,
     originalRepoTag: repoTag, // Full ref from manifest (for docker.getImage)
+    layerSizes,
   };
 }

@@ -38,6 +38,10 @@ export type PushProgress = {
   queueIndex?: number;
   queueTotal?: number;
   hint?: string;
+  /** Bytes loaded or uploaded so far in the current step. */
+  bytes?: { current: number; total: number; perSecond?: number };
+  /** The current step is running but cannot report how far along it is. */
+  indeterminate?: boolean;
 };
 
 export type PushQueueItem = {

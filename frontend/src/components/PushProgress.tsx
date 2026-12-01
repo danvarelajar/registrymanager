@@ -32,10 +32,13 @@ export function PushProgress({
     if (!isPushing) setCancelling(false);
   }, [isPushing]);
 
+  const imageProgress = Math.min(Math.max(p?.progress ?? 0, 0), 100);
   // Overall progress: for queue, blend queue position with per-image progress
   const overallProgress = isQueue
-    ? (queueIndex / queueTotal) * 100 + (p?.progress ?? 0) / queueTotal
-    : (p?.progress ?? 0);
+    ? (queueIndex / queueTotal) * 100 + imageProgress / queueTotal
+    : imageProgress;
+  const stopping = isCancelling || cancelling;
+  const busy = isPushing && (stopping || Boolean(p?.indeterminate));
 
   const title = isError
     ? 'Push failed'
@@ -79,14 +82,29 @@ export function PushProgress({
                 <span className="shrink-0 font-mono text-surface-500">{formatElapsed(p.elapsed)}</span>
               )}
             </div>
-            <div className="h-2 overflow-hidden rounded-full bg-surface-800">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  isCancelling || cancelling ? 'bg-amber-500' : 'bg-accent-500'
-                }`}
-                style={{ width: `${overallProgress}%` }}
-              />
-            </div>
+            {!isError && (
+              <>
+                <ProgressBar
+                  label={isQueue ? 'Current image' : 'Push progress'}
+                  value={imageProgress}
+                  stopping={stopping}
+                  busy={busy}
+                />
+                <div className="mt-2 flex justify-between gap-3 font-mono text-xs text-slate-400">
+                  <span>{p.bytes ? formatTransfer(p.bytes) : ''}</span>
+                  <span className="shrink-0">{Math.floor(imageProgress)}%</span>
+                </div>
+              </>
+            )}
+            {isQueue && !isError && (
+              <div className="mt-4">
+                <div className="mb-2 flex justify-between text-sm text-slate-400">
+                  <span>All images</span>
+                  <span className="font-mono text-xs">{Math.floor(overallProgress)}%</span>
+                </div>
+                <ProgressBar label="All images" value={overallProgress} stopping={stopping} busy={false} />
+              </div>
+            )}
           </div>
         )}
         {isQueue && status?.queue && status.queue.length > 0 && isPushing && (
@@ -167,6 +185,47 @@ export function PushProgress({
       </div>
     </div>
   );
+}
+
+function ProgressBar({
+  label,
+  value,
+  stopping,
+  busy,
+}: {
+  label: string;
+  value: number;
+  stopping: boolean;
+  busy: boolean;
+}) {
+  return (
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.floor(value)}
+      className="h-2 overflow-hidden rounded-full bg-surface-800"
+    >
+      <div
+        className={`h-full transition-all duration-300 ${stopping ? 'bg-amber-500' : 'bg-accent-500'} ${
+          busy ? 'animate-pulse' : ''
+        }`}
+        style={{ width: `${value}%` }}
+      />
+    </div>
+  );
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+  return `${Math.round(bytes / 1e3)} KB`;
+}
+
+function formatTransfer({ current, total, perSecond }: { current: number; total: number; perSecond?: number }): string {
+  const speed = perSecond ? ` · ${formatBytes(perSecond)}/s` : '';
+  return `${formatBytes(current)} of ${formatBytes(total)}${speed}`;
 }
 
 function formatElapsed(ms: number | undefined): string {

@@ -5,8 +5,16 @@ import { parseTarManifest } from './tar-parser.js';
 import path from 'path';
 import { imageRegistryHost, imageDestination, resolveDockerAuth, dockerConfigPath } from './docker-auth.js';
 import { logger } from './logger.js';
+import { createSpeedMeter, createUploadTracker } from './push-progress.js';
 
 const docker = new Docker();
+
+// The UI polls twice a second, so there is no point in updating much more often.
+const PROGRESS_INTERVAL_MS = 250;
+const LOAD_START = 5;
+const LOAD_END = 20;
+const PUSH_END = 95;
+const CANCELLED_LOAD_WAIT_MS = 15000;
 
 export function cancelledError() {
   const err = new Error('Push cancelled');
@@ -91,6 +99,37 @@ async function removeImage(ref, ctx) {
   }
 }
 
+async function imageExists(ref) {
+  try {
+    await docker.getImage(ref).inspect();
+    return true;
+  } catch (err) {
+    if (err.statusCode === 404) return false;
+    throw err;
+  }
+}
+
+/**
+ * Once Docker has the whole tar it still registers the image shortly after the request is
+ * aborted, so wait for it to appear before removing it. This runs before the push is reported
+ * as cancelled, so it cannot remove an image loaded by a later push.
+ */
+async function removeCancelledLoad(ref, ctx) {
+  const deadline = Date.now() + CANCELLED_LOAD_WAIT_MS;
+  try {
+    while (Date.now() < deadline) {
+      if (await imageExists(ref)) {
+        await removeImage(ref, ctx);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    logger.warn('docker', `${ref} had not appeared ${seconds(CANCELLED_LOAD_WAIT_MS)} after the cancel. If Docker finishes loading it later, remove it with: docker rmi ${ref}`, ctx);
+  } catch (err) {
+    logger.warn('docker', `Could not check for a leftover image ${ref}`, { ...ctx, error: err });
+  }
+}
+
 // Docker push/load stream events worth keeping. Per-chunk progress lines are skipped.
 const NOISY_STATUS = /^(Pushing|Preparing|Waiting|Loading layer)$/;
 
@@ -130,6 +169,8 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
   const startTime = Date.now();
 
   const emit = (stage, progress, message, extra = {}) => {
+    // Once cancelled, leave the server's "Cancelling" state in place.
+    if (signal?.aborted) return;
     onProgress?.({ stage, progress, message, elapsed: Date.now() - startTime, ...extra });
   };
 
@@ -151,7 +192,7 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
     logger.error('push', `Could not read image manifest from ${file}`, { ...baseCtx, step: 'parse', error: err });
     throw err;
   }
-  const { component, tag, fullRepoTag, originalRepoTag } = manifest;
+  const { component, tag, fullRepoTag, originalRepoTag, layerSizes } = manifest;
   const loadedImageRef = originalRepoTag || `${component}:${tag}`;
   const ctx = { ...baseCtx, image: `${component}:${tag}` };
   logger.info('push', `Starting push of ${component}:${tag}`, { ...ctx, sourceRef: loadedImageRef, registries: registryKeys });
@@ -195,7 +236,9 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
   }
 
   throwIfAborted(signal);
-  emit('loading', 5, 'Loading image into Docker...');
+  const existedBefore = await imageExists(loadedImageRef);
+  throwIfAborted(signal);
+  emit('loading', LOAD_START, 'Loading image into Docker...');
   const loadStart = Date.now();
   logger.info('push', `Loading ${file} into Docker`, { ...ctx, step: 'load' });
   const fileStream = fs.createReadStream(filePath);
@@ -207,20 +250,47 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
     }
   };
   signal?.addEventListener('abort', abortFile, { once: true });
+
+  // Docker reports nothing until the load has finished, so measure how much of the tar it has read.
+  const loadSpeed = createSpeedMeter();
+  const loadTimer = setInterval(() => {
+    if (!sizeBytes) return;
+    const current = Math.min(fileStream.bytesRead, sizeBytes);
+    const pct = LOAD_START + (current / sizeBytes) * (LOAD_END - LOAD_START);
+    if (current >= sizeBytes) {
+      emit('loading', pct, 'Docker is unpacking the image...', { indeterminate: true });
+    } else {
+      emit('loading', pct, 'Loading image into Docker...', {
+        bytes: { current, total: sizeBytes, perSecond: loadSpeed(current) },
+      });
+    }
+  }, PROGRESS_INTERVAL_MS);
+
   try {
-    const loadStream = await docker.loadImage(fileStream);
+    // loadImage only resolves once the load is done. Closing the file alone leaves the request
+    // half-sent and Docker waiting for the rest, so cancelling has to abort the request itself.
+    const loadStream = await docker.loadImage(fileStream, { abortSignal: signal });
     await waitForProgress(loadStream, signal, streamEventLogger(ctx, 'load'));
   } catch (err) {
-    if (!isCancelledError(err)) logger.error('push', `Loading ${file} into Docker failed`, { ...ctx, step: 'load', error: err });
+    if (signal?.aborted) {
+      logger.warn('push', `Loading ${file} cancelled after ${seconds(Date.now() - loadStart)}`, { ...ctx, step: 'load' });
+      // Keep an image that was already there. A partly sent tar leaves nothing to remove.
+      if (!existedBefore && sizeBytes && fileStream.bytesRead >= sizeBytes) {
+        await removeCancelledLoad(loadedImageRef, ctx);
+      }
+      throw cancelledError();
+    }
+    logger.error('push', `Loading ${file} into Docker failed`, { ...ctx, step: 'load', error: err });
     throw err;
   } finally {
+    clearInterval(loadTimer);
     signal?.removeEventListener('abort', abortFile);
   }
   logger.info('push', `Loaded ${loadedImageRef} in ${seconds(Date.now() - loadStart)}`, { ...ctx, step: 'load' });
-  emit('loading', 20, 'Image loaded');
+  emit('loading', LOAD_END, 'Image loaded');
 
   const total = targets.length;
-  const progressPerTarget = 75 / total;
+  const progressPerTarget = (PUSH_END - LOAD_END) / total;
   let pushed = 0;
   const pushedRefs = [];
 
@@ -228,7 +298,7 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
     for (const target of targets) {
       throwIfAborted(signal);
       const tctx = { ...ctx, registry: target.name, target: target.target };
-      emit('tagging', 20 + pushed * progressPerTarget, `Tagging for ${target.name}...`);
+      emit('tagging', LOAD_END + pushed * progressPerTarget, `Tagging for ${target.name}...`);
       try {
         const img = docker.getImage(loadedImageRef);
         await img.tag({ repo: target.remoteRepo, tag: target.tag });
@@ -239,33 +309,66 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
       pushedRefs.push(target.target);
 
       throwIfAborted(signal);
-      const pct = 20 + (pushed + 0.5) * progressPerTarget;
-      emit('pushing', pct, `Pushing to ${target.name}...`, { target: target.target });
+      const basePct = LOAD_END + pushed * progressPerTarget;
+      emit('pushing', basePct, `Preparing upload to ${target.name}...`, { target: target.target, indeterminate: true });
+
+      const tracker = createUploadTracker(layerSizes);
+      const uploadSpeed = createSpeedMeter();
+      const logEvent = streamEventLogger(tctx, 'push');
+      let bestFraction = 0;
+      let lastEmit = 0;
+      const onPushEvent = (event) => {
+        logEvent(event);
+        if (!tracker.update(event)) return;
+        const { current, total: totalBytes, sent } = tracker.totals();
+        if (!totalBytes) return;
+        const complete = current >= totalBytes;
+        const now = Date.now();
+        if (!complete && now - lastEmit < PROGRESS_INTERVAL_MS) return;
+        lastEmit = now;
+        // A retried layer restarts at zero; the byte count shows that, but the bar never moves back.
+        bestFraction = Math.max(bestFraction, current / totalBytes);
+        const pct = basePct + bestFraction * progressPerTarget;
+        if (complete) {
+          emit('pushing', pct, `Waiting for ${target.name} to confirm the upload...`, {
+            target: target.target,
+            indeterminate: true,
+          });
+        } else {
+          emit('pushing', pct, `Uploading to ${target.name}...`, {
+            target: target.target,
+            bytes: { current, total: totalBytes, perSecond: uploadSpeed(sent) },
+          });
+        }
+      };
 
       const pushStart = Date.now();
       logger.info('push', `Pushing ${target.target}`, { ...tctx, step: 'push' });
       try {
-        const pushStream = await docker.getImage(target.target).push({ authconfig: target.authconfig });
-        await waitForProgress(pushStream, signal, streamEventLogger(tctx, 'push'));
+        const pushStream = await docker.getImage(target.target).push({
+          authconfig: target.authconfig,
+          abortSignal: signal,
+        });
+        await waitForProgress(pushStream, signal, onPushEvent);
       } catch (err) {
-        if (isCancelledError(err)) {
+        if (signal?.aborted) {
           logger.warn('push', `Push of ${target.target} cancelled after ${seconds(Date.now() - pushStart)}`, { ...tctx, step: 'push' });
-        } else {
-          logger.error('push', `Push of ${target.target} failed after ${seconds(Date.now() - pushStart)}`, {
-            ...tctx,
-            step: 'push',
-            error: err,
-          });
+          throw cancelledError();
         }
+        logger.error('push', `Push of ${target.target} failed after ${seconds(Date.now() - pushStart)}`, {
+          ...tctx,
+          step: 'push',
+          error: err,
+        });
         throw err;
       }
       logger.info('push', `Pushed ${target.target} in ${seconds(Date.now() - pushStart)}`, { ...tctx, step: 'push' });
 
       pushed++;
-      emit('pushing', 20 + pushed * progressPerTarget, `Pushed to ${target.name}`);
+      emit('pushing', LOAD_END + pushed * progressPerTarget, `Pushed to ${target.name}`);
     }
   } finally {
-    emit('cleanup', 95, 'Removing Docker images...');
+    emit('cleanup', PUSH_END, 'Removing Docker images...');
     const toRemove = new Set([...pushedRefs, loadedImageRef]);
     for (const ref of toRemove) {
       await removeImage(ref, ctx);
