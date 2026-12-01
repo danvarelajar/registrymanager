@@ -233,33 +233,38 @@ export async function getTags(registryKey, repository) {
   return data.tags || [];
 }
 
+// Include the multi-platform index types. Without them a registry may answer with one
+// platform's image instead of the index the tag points at, and the wrong digest gets deleted.
+const MANIFEST_ACCEPT = [
+  'application/vnd.oci.image.index.v1+json',
+  'application/vnd.docker.distribution.manifest.list.v2+json',
+  'application/vnd.oci.image.manifest.v1+json',
+  'application/vnd.docker.distribution.manifest.v2+json',
+].join(', ');
+
 export async function getManifestDigest(registryKey, repository, tag) {
   const encoded = encodeRepositoryPath(repository);
   const res = await authorizedFetch(registryKey, `/v2/${encoded}/manifests/${encodeURIComponent(tag)}`, {
     scope: `repository:${repository}:pull`,
-    headers: {
-      Accept: 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json',
-    },
+    headers: { Accept: MANIFEST_ACCEPT },
   });
   if (!res.ok) throw new Error(`Manifest fetch failed: ${res.status}`);
   return res.headers.get('docker-content-digest');
 }
 
 export async function deleteManifest(registryKey, repository, digest) {
+  const registry = getRegistryById(registryKey);
   const encoded = encodeRepositoryPath(repository);
   const res = await authorizedFetch(registryKey, `/v2/${encoded}/manifests/${digest}`, {
     method: 'DELETE',
-    scope: `repository:${repository}:*`,
-    headers: {
-      Accept: 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json',
-    },
+    // OCIR only accepts pull and push as token actions. A token without a scope works for its other requests.
+    scope: isOcirHost(registry?.hostname) ? '' : `repository:${repository}:*`,
+    headers: { Accept: MANIFEST_ACCEPT },
   });
-  if (!res.ok && res.status !== 404) {
-    const body = await res.text();
-    if (res.status === 405) {
-      throw new Error('Registry does not support manifest deletion (405 Method Not Allowed). Deletion may be disabled on this registry.');
-    }
-    throw new Error(`Delete failed: ${res.status}${body ? ` - ${body}` : ''}`);
-  }
-  return true;
+  if (res.ok) return;
+  let message;
+  if (res.status === 404) message = 'The registry could not find this image, so nothing was deleted.';
+  else if (res.status === 405) message = 'This registry does not allow deleting images this way (405 Method Not Allowed).';
+  else message = `Delete failed: ${await failureMessage(res)}`;
+  throw Object.assign(new Error(message), { statusCode: res.status });
 }

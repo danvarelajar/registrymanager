@@ -189,13 +189,27 @@ async function errorFromResponse(res: Response, fallback: string): Promise<strin
   return fallback;
 }
 
-export async function getCatalog(registryKey: string): Promise<string[]> {
-  const res = await fetch(
-    `${API}/registry/${encodeURIComponent(registryKey)}/catalog`
-  );
-  if (!res.ok) throw new Error(await errorFromResponse(res, 'Failed to load catalog'));
-  const data = await res.json();
-  return data.repositories || [];
+export type Catalog = {
+  repositories: string[];
+  /** The registry cannot list everything, so only repositories this app knows are included. */
+  partial: boolean;
+  namespace?: string;
+};
+
+export async function getCatalog(registryKey: string): Promise<Catalog> {
+  const res = await fetch(`${API}/registry/${encodeURIComponent(registryKey)}/catalog`);
+  if (!res.ok) throw new Error(await errorFromResponse(res, 'Failed to load repositories'));
+  return res.json();
+}
+
+export async function addRepository(registryKey: string, repository: string): Promise<string> {
+  const res = await fetch(`${API}/registry/${encodeURIComponent(registryKey)}/repositories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repository }),
+  });
+  if (!res.ok) throw new Error(await errorFromResponse(res, 'Failed to add repository'));
+  return (await res.json()).repository;
 }
 
 export async function getTags(
@@ -211,20 +225,36 @@ export async function getTags(
   return data.tags || [];
 }
 
-export async function deleteTag(
+/** An image and every tag that points at it. Deleting the image removes all of these tags. */
+export type RegistryImage = { digest: string; tags: string[] };
+
+export async function inspectImage(registryKey: string, repository: string, tag: string): Promise<RegistryImage> {
+  const params = new URLSearchParams({ repository, tag });
+  const res = await fetch(`${API}/registry/${encodeURIComponent(registryKey)}/image?${params}`);
+  if (!res.ok) throw new Error(await errorFromResponse(res, 'Failed to look up image'));
+  return res.json();
+}
+
+export type DeleteResult = {
+  accepted: boolean;
+  verified: boolean;
+  /** Tags still listed after the delete, or null if that could not be checked. */
+  remaining: string[] | null;
+};
+
+export async function deleteImage(
   registryKey: string,
-  repo: string,
-  tag: string
-): Promise<void> {
-  const params = new URLSearchParams({ repository: repo, tag });
-  const res = await fetch(
-    `${API}/registry/${encodeURIComponent(registryKey)}/manifests?${params}`,
-    { method: 'DELETE' }
-  );
-  if (!res.ok) {
-    const e = await res.json().catch(() => ({}));
-    throw new Error(e.error || 'Delete failed');
-  }
+  repository: string,
+  tag: string,
+  image: RegistryImage
+): Promise<DeleteResult> {
+  const res = await fetch(`${API}/registry/${encodeURIComponent(registryKey)}/image`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repository, tag, ...image }),
+  });
+  if (!res.ok) throw new Error(await errorFromResponse(res, 'Delete failed'));
+  return res.json();
 }
 
 // --- Logs & diagnostics ---

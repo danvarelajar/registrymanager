@@ -12,6 +12,8 @@ import * as db from './db.js';
 import { imageDestination, isOcirHost, resolveDockerAuth, dockerConfigPath } from './docker-auth.js';
 import { logger, hintFor } from './logger.js';
 import { runDiagnostics } from './diagnostics.js';
+import { mapLimit } from './map-limit.js';
+import { RequestError, addRepository, deleteImage, inspectImage, listRepositories } from './registry-manage.js';
 import { WATCH_FOLDER, PORT } from './config.js';
 
 const app = express();
@@ -280,20 +282,6 @@ app.get('/api/push/status', (req, res) => {
   });
 });
 
-async function mapLimit(items, limit, worker) {
-  const results = new Array(items.length);
-  let next = 0;
-  async function run() {
-    while (next < items.length) {
-      const i = next++;
-      results[i] = await worker(items[i], i);
-    }
-  }
-  const workers = Array.from({ length: Math.min(limit, items.length) || 0 }, () => run());
-  await Promise.all(workers);
-  return results;
-}
-
 // --- Registry check (batch presence) ---
 app.post('/api/registry/check', async (req, res) => {
   const { images, registryIds } = req.body;
@@ -372,14 +360,25 @@ app.post('/api/registry/check', async (req, res) => {
   }
 });
 
-// --- Registry (catalog, tags, delete tag) ---
+// --- Registry (repositories, tags, delete image) ---
+function sendRegistryError(res, err, message) {
+  logger.warn('registry', message, { error: err });
+  res.status(err instanceof RequestError ? err.statusCode : 500).json({ error: err.message });
+}
+
 app.get('/api/registry/:key/catalog', async (req, res) => {
   try {
-    const repos = await registry.getCatalog(req.params.key);
-    res.json({ repositories: repos });
+    res.json(await listRepositories(req.params.key));
   } catch (err) {
-    logger.warn('registry', `Catalog request failed for ${registryLabel(req.params.key)}`, { error: err });
-    res.status(500).json({ error: err.message });
+    sendRegistryError(res, err, `Catalog request failed for ${registryLabel(req.params.key)}`);
+  }
+});
+
+app.post('/api/registry/:key/repositories', async (req, res) => {
+  try {
+    res.status(201).json({ repository: await addRepository(req.params.key, req.body?.repository) });
+  } catch (err) {
+    sendRegistryError(res, err, `Adding a repository failed on ${registryLabel(req.params.key)}`);
   }
 });
 
@@ -390,45 +389,32 @@ app.get('/api/registry/:key/tags', async (req, res) => {
     const tags = await registry.getTags(req.params.key, repo);
     res.json({ tags });
   } catch (err) {
-    logger.warn('registry', `Tag list failed for ${repo} on ${registryLabel(req.params.key)}`, { error: err });
-    res.status(500).json({ error: err.message });
+    sendRegistryError(res, err, `Tag list failed for ${repo} on ${registryLabel(req.params.key)}`);
   }
 });
 
-app.get('/api/registry/:key/repositories/:repo/tags', async (req, res) => {
+app.get('/api/registry/:key/image', async (req, res) => {
+  const { repository, tag } = req.query;
+  if (typeof repository !== 'string' || typeof tag !== 'string' || !repository || !tag) {
+    return res.status(400).json({ error: 'repository and tag required' });
+  }
   try {
-    const tags = await registry.getTags(req.params.key, req.params.repo);
-    res.json({ tags });
+    res.json(await inspectImage(req.params.key, repository, tag));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendRegistryError(res, err, `Looking up ${repository}:${tag} failed on ${registryLabel(req.params.key)}`);
   }
 });
 
-async function deleteTag(registryKey, repo, tag) {
-  const digest = await registry.getManifestDigest(registryKey, repo, tag);
-  await registry.deleteManifest(registryKey, repo, digest);
-}
-
-app.delete('/api/registry/:key/manifests', async (req, res) => {
-  const repo = req.query.repository;
-  const tag = req.query.tag;
-  if (!repo || !tag) return res.status(400).json({ error: 'repository and tag required' });
-  try {
-    await deleteTag(req.params.key, repo, tag);
-    logger.info('registry', `Deleted ${repo}:${tag} on ${registryLabel(req.params.key)}`);
-    res.json({ deleted: true });
-  } catch (err) {
-    logger.error('registry', `Deleting ${repo}:${tag} on ${registryLabel(req.params.key)} failed`, { error: err });
-    res.status(500).json({ error: err.message });
+// Needs the digest and full tag list from GET /image, so a delete always matches what was confirmed.
+app.delete('/api/registry/:key/image', async (req, res) => {
+  const { repository, tag, digest, tags } = req.body || {};
+  if (![repository, tag, digest].every((v) => typeof v === 'string' && v) || !Array.isArray(tags)) {
+    return res.status(400).json({ error: 'repository, tag, digest and tags required' });
   }
-});
-
-app.delete('/api/registry/:key/manifests/:repo/:tag', async (req, res) => {
   try {
-    await deleteTag(req.params.key, req.params.repo, req.params.tag);
-    res.json({ deleted: true });
+    res.json(await deleteImage(req.params.key, { repository, tag, digest, tags }));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendRegistryError(res, err, `Deleting ${repository}:${tag} failed on ${registryLabel(req.params.key)}`);
   }
 });
 

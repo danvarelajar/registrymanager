@@ -1,6 +1,6 @@
 import Docker from 'dockerode';
 import fs from 'fs';
-import { getRegistryById } from './db.js';
+import { addKnownRepository, getRegistryById } from './db.js';
 import { parseTarManifest } from './tar-parser.js';
 import path from 'path';
 import { imageRegistryHost, imageDestination, resolveDockerAuth, dockerConfigPath } from './docker-auth.js';
@@ -227,6 +227,8 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
     });
     const remoteRepo = `${host}/${dest.repository}`;
     targets.push({
+      registryId: registry.id,
+      repository: dest.repository,
       name: registry.name,
       target: `${remoteRepo}:${dest.tag}`,
       remoteRepo,
@@ -362,6 +364,7 @@ export async function pushTar(filePath, registryKeys, onProgress, signal) {
         });
         throw err;
       }
+      addKnownRepository(target.registryId, target.repository);
       logger.info('push', `Pushed ${target.target} in ${seconds(Date.now() - pushStart)}`, { ...tctx, step: 'push' });
 
       pushed++;

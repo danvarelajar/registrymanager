@@ -38,6 +38,12 @@ function migrate() {
       error TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS known_repositories (
+      registry_id TEXT NOT NULL,
+      repository TEXT NOT NULL,
+      PRIMARY KEY (registry_id, repository)
+    );
+
     CREATE TABLE IF NOT EXISTS app_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ts TEXT NOT NULL,
@@ -112,7 +118,22 @@ export function updateRegistry(id, name, hostname, port) {
 
 export function deleteRegistry(id) {
   const d = init();
+  d.prepare('DELETE FROM known_repositories WHERE registry_id = ?').run(id);
   d.prepare('DELETE FROM registries WHERE id = ?').run(id);
+}
+
+// --- Known repositories (for registries that cannot list them, such as OCIR) ---
+export function getKnownRepositories(registryId) {
+  return init()
+    .prepare('SELECT repository FROM known_repositories WHERE registry_id = ? ORDER BY repository')
+    .all(registryId)
+    .map((row) => row.repository);
+}
+
+export function addKnownRepository(registryId, repository) {
+  init()
+    .prepare('INSERT OR IGNORE INTO known_repositories (registry_id, repository) VALUES (?, ?)')
+    .run(registryId, repository);
 }
 
 export function getScanCache() {

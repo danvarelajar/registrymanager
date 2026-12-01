@@ -1,0 +1,147 @@
+import * as db from './db.js';
+import * as registry from './registry.js';
+import { isOcirHost, ocirNamespaceFromUsername, resolveDockerAuth } from './docker-auth.js';
+import { mapLimit } from './map-limit.js';
+import { logger } from './logger.js';
+
+const CONCURRENCY = 4;
+const TAG_PAGE_SIZE = 1000; // getTags reads a single page of this size
+const REPOSITORY = /^[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*$/;
+
+export class RequestError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function requireRegistry(registryId) {
+  const r = db.getRegistryById(registryId);
+  if (!r) throw new RequestError(404, 'Registry not found');
+  return r;
+}
+
+async function ocirNamespace(r) {
+  const auth = await resolveDockerAuth(r.hostname, r.port);
+  const ns = ocirNamespaceFromUsername(auth?.username);
+  if (!ns) throw new RequestError(400, `OCIR requires docker login for ${r.hostname}.`);
+  return ns;
+}
+
+/** OCIR answers 403 or 404 for a repository that does not exist or is not visible to this login. */
+function isMissing(err) {
+  return /Tags list failed: (403|404)/.test(err.message || '');
+}
+
+/**
+ * Repositories to show in the browser. OCIR does not let a docker login list every repository,
+ * so check the ones this app knows: scanned images, earlier pushes and ones added by hand.
+ */
+export async function listRepositories(registryId) {
+  const r = requireRegistry(registryId);
+  if (!isOcirHost(r.hostname)) return { repositories: await registry.getCatalog(registryId), partial: false };
+
+  const ns = await ocirNamespace(r);
+  const candidates = new Set(db.getKnownRepositories(registryId));
+  for (const file of db.getScanCache().files) {
+    if (file?.component) candidates.add(`${ns}/${file.component}`.toLowerCase());
+  }
+
+  const repositories = [];
+  let firstError = null;
+  await mapLimit([...candidates], CONCURRENCY, async (repository) => {
+    try {
+      await registry.getTags(registryId, repository);
+      repositories.push(repository);
+      db.addKnownRepository(registryId, repository);
+    } catch (err) {
+      if (!isMissing(err)) firstError = firstError || err;
+    }
+  });
+  // Never present a failed check as "this repository does not exist".
+  if (firstError) throw firstError;
+  return { repositories: repositories.sort(), partial: true, namespace: ns };
+}
+
+/** Add an OCIR repository by name. Accepts webui, <namespace>/webui or <host>/<namespace>/webui. */
+export async function addRepository(registryId, input) {
+  const r = requireRegistry(registryId);
+  if (!isOcirHost(r.hostname)) throw new RequestError(400, 'Only OCIR repositories need to be added by name.');
+  const ns = await ocirNamespace(r);
+
+  let name = String(input || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const host = r.hostname.toLowerCase();
+  if (name.startsWith(`${host}/`)) name = name.slice(host.length + 1);
+  if (!name.startsWith(`${ns}/`)) name = `${ns}/${name}`;
+  if (!REPOSITORY.test(name)) throw new RequestError(400, 'Enter a repository name without a tag, for example webui.');
+
+  try {
+    await registry.getTags(registryId, name);
+  } catch (err) {
+    if (isMissing(err)) {
+      throw new RequestError(404, `${name} was not found, or this docker login cannot read it.`);
+    }
+    throw err;
+  }
+  db.addKnownRepository(registryId, name);
+  return name;
+}
+
+/**
+ * The image behind a tag, and every tag pointing at it. Registries delete images rather than
+ * tags, so all of these tags disappear together. Any failed lookup fails the whole call,
+ * because an incomplete list would hide what a delete removes.
+ */
+export async function inspectImage(registryId, repository, tag) {
+  requireRegistry(registryId);
+  const tags = await registry.getTags(registryId, repository);
+  if (!tags.includes(tag)) throw new RequestError(404, `${repository}:${tag} no longer exists.`);
+  if (tags.length >= TAG_PAGE_SIZE) {
+    throw new RequestError(409, `${repository} has too many tags to check which ones share this image.`);
+  }
+  const digests = await mapLimit(tags, CONCURRENCY, (t) => registry.getManifestDigest(registryId, repository, t));
+  const digest = digests[tags.indexOf(tag)];
+  if (!/^sha256:[0-9a-f]{64}$/.test(digest || '') || digests.some((d) => !d)) {
+    throw new Error('The registry did not return an image digest for every tag, so nothing was deleted.');
+  }
+  return { digest, tags: tags.filter((_, i) => digests[i] === digest).sort() };
+}
+
+/**
+ * Delete the image behind a tag. The caller passes the digest and tags the user confirmed;
+ * if either has changed since, nothing is deleted.
+ */
+export async function deleteImage(registryId, { repository, tag, digest, tags }) {
+  const r = requireRegistry(registryId);
+  const now = await inspectImage(registryId, repository, tag);
+  const confirmed = [...new Set(tags)].sort();
+  if (now.digest !== digest || JSON.stringify(now.tags) !== JSON.stringify(confirmed)) {
+    throw new RequestError(409, 'This image or its tags changed after you confirmed. Nothing was deleted; review it and try again.');
+  }
+
+  try {
+    await registry.deleteManifest(registryId, repository, digest);
+  } catch (err) {
+    if (isOcirHost(r.hostname) && [401, 403].includes(err.statusCode)) {
+      throw new RequestError(403, `OCIR refused the delete. Deleting images needs "manage repos" permission in the compartment. (${err.message})`);
+    }
+    throw err;
+  }
+  logger.info('registry', `Delete accepted for ${repository}@${digest} on ${r.name}`, {
+    registry: r.name, repository, digest, tags: confirmed,
+  });
+
+  // The delete has been accepted; a failed check must not make it look like it was not.
+  let remaining = null;
+  try {
+    const left = await registry.getTags(registryId, repository);
+    remaining = confirmed.filter((t) => left.includes(t));
+  } catch (err) {
+    if (isMissing(err)) remaining = [];
+    else logger.warn('registry', `Could not check ${repository} after the delete`, { registry: r.name, error: err });
+  }
+  if (remaining?.length) {
+    logger.warn('registry', `${repository} still lists ${remaining.join(', ')} after the delete`, { registry: r.name, digest });
+  }
+  return { accepted: true, verified: remaining !== null && remaining.length === 0, remaining };
+}
