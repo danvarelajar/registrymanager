@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import * as db from './db.js';
 import * as registry from './registry.js';
 import { isOcirHost, ocirNamespaceFromUsername, resolveDockerAuth } from './docker-auth.js';
@@ -63,8 +64,8 @@ export async function listRepositories(registryId) {
   return { repositories: repositories.sort(), partial: true, namespace: ns };
 }
 
-/** Add an OCIR repository by name. Accepts webui, <namespace>/webui or <host>/<namespace>/webui. */
-export async function addRepository(registryId, input) {
+/** Full OCIR repository name. Accepts webui, <namespace>/webui or <host>/<namespace>/webui. */
+async function resolveOcirRepository(registryId, input) {
   const r = requireRegistry(registryId);
   if (!isOcirHost(r.hostname)) throw new RequestError(400, 'Only OCIR repositories need to be added by name.');
   const ns = await ocirNamespace(r);
@@ -73,18 +74,100 @@ export async function addRepository(registryId, input) {
   const host = r.hostname.toLowerCase();
   if (name.startsWith(`${host}/`)) name = name.slice(host.length + 1);
   if (!name.startsWith(`${ns}/`)) name = `${ns}/${name}`;
-  if (!REPOSITORY.test(name)) throw new RequestError(400, 'Enter a repository name without a tag, for example webui.');
+  if (name.length > 255 || !REPOSITORY.test(name)) {
+    throw new RequestError(400, 'Enter a repository name without a tag, for example webui.');
+  }
+  return { r, name };
+}
 
+/** The repository's tags, or null when OCIR says it is missing or not readable. */
+async function readTags(registryId, name) {
   try {
-    await registry.getTags(registryId, name);
+    return await registry.getTags(registryId, name);
   } catch (err) {
-    if (isMissing(err)) {
-      throw new RequestError(404, `${name} was not found, or this docker login cannot read it.`);
-    }
+    if (isMissing(err)) return null;
     throw err;
+  }
+}
+
+/** Add an existing OCIR repository to the list. Never creates one. */
+export async function addRepository(registryId, input) {
+  const { name } = await resolveOcirRepository(registryId, input);
+  if (!(await readTags(registryId, name))) {
+    throw Object.assign(
+      new RequestError(404, `${name} was not found, or this docker login cannot read it.`),
+      { code: 'REPOSITORY_NOT_FOUND', repository: name }
+    );
   }
   db.addKnownRepository(registryId, name);
   return name;
+}
+
+/**
+ * Create an OCIR repository. A docker login cannot create an empty one, but OCIR can create a
+ * repository on the first push, so this pushes a tiny placeholder image.
+ *
+ * OCIR answers 403 both for a missing repository and for one this login cannot read. The
+ * placeholder gets a unique tag, so it cannot replace an image if the repository does exist.
+ */
+export async function createRepository(registryId, { repository, confirm }) {
+  const { r, name } = await resolveOcirRepository(registryId, repository);
+  if (confirm !== name) throw new RequestError(400, `Confirm the full repository name (${name}) to create it.`);
+
+  if (await readTags(registryId, name)) {
+    db.addKnownRepository(registryId, name);
+    return { repository: name, created: false, verified: true, placeholder: null };
+  }
+
+  const placeholder = `fsrm-placeholder-${crypto.randomUUID()}`;
+  const ctx = { registry: r.name, repository: name, placeholder };
+  logger.info('registry', `Creating ${name} on ${r.name}`, ctx);
+  let pushError = null;
+  try {
+    await registry.pushPlaceholderImage(registryId, name, placeholder);
+  } catch (err) {
+    pushError = err;
+  }
+
+  // A push can fail or time out after OCIR has created the repository, so check either way.
+  // A new repository may also take a moment to become readable.
+  let tags = null;
+  for (let attempt = 0; attempt < 3 && !tags; attempt++) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, 1000));
+    tags = await readTags(registryId, name).catch((err) => {
+      logger.warn('registry', `Could not check ${name} after creating it`, { ...ctx, error: err });
+      return null;
+    });
+    if (pushError?.statusCode && !tags) break;
+  }
+
+  if (pushError && !tags) {
+    if ([401, 403].includes(pushError.statusCode)) {
+      throw new RequestError(
+        403,
+        `OCIR refused to create ${name}. The account needs "Create repository on first push in root compartment" turned on, ` +
+          `and your user needs permission to create repositories there. You can also create it in the Oracle Console, ` +
+          `then add it here. (${pushError.message})`
+      );
+    }
+    if (pushError.statusCode) throw pushError;
+    throw new Error(`The connection failed before OCIR confirmed ${name}. It may have been created; try adding it to the list. (${pushError.message})`);
+  }
+
+  db.addKnownRepository(registryId, name);
+  const listed = Boolean(tags?.includes(placeholder));
+  const verified = listed && !pushError;
+  if (pushError) {
+    logger.warn('registry', `${name} can be read now, but the placeholder push reported an error`, { ...ctx, error: pushError });
+  } else {
+    logger.info('registry', `Created ${name} on ${r.name}`, { ...ctx, verified });
+  }
+  return {
+    repository: name,
+    created: true,
+    verified,
+    placeholder: listed || !pushError ? placeholder : null,
+  };
 }
 
 /**

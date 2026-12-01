@@ -1,5 +1,7 @@
+import crypto from 'crypto';
 import http from 'http';
 import https from 'https';
+import zlib from 'zlib';
 import { getRegistryById } from './db.js';
 import {
   encodeRepositoryPath,
@@ -102,7 +104,7 @@ function rawFetchOnce(url, options = {}) {
       clearTimeout(timer);
       reject(err);
     });
-    req.end();
+    req.end(options.body);
   });
 }
 
@@ -267,4 +269,66 @@ export async function deleteManifest(registryKey, repository, digest) {
   else if (res.status === 405) message = 'This registry does not allow deleting images this way (405 Method Not Allowed).';
   else message = `Delete failed: ${await failureMessage(res)}`;
   throw Object.assign(new Error(message), { statusCode: res.status });
+}
+
+function sha256(data) {
+  return `sha256:${crypto.createHash('sha256').update(data).digest('hex')}`;
+}
+
+async function requireOk(res, step) {
+  if (res.ok) return res;
+  throw Object.assign(new Error(`${step} failed: ${await failureMessage(res)}`), { statusCode: res.status });
+}
+
+/** Push a minimal image with one empty layer. Nothing here is retried, because none of it is read-only. */
+export async function pushPlaceholderImage(registryKey, repository, tag) {
+  const base = registryBase(registryKey);
+  if (!base) throw new Error('Unknown registry');
+  const origin = new URL(`https://${base}`).origin;
+  const repoPath = `/v2/${encodeRepositoryPath(repository)}`;
+  const scope = `repository:${repository}:pull,push`;
+
+  const send = (method, urlPath, body, contentType) =>
+    authorizedFetch(registryKey, urlPath, {
+      method,
+      scope,
+      body,
+      headers: { 'Content-Length': body.length, ...(contentType ? { 'Content-Type': contentType } : {}) },
+    });
+
+  const uploadBlob = async (data) => {
+    const digest = sha256(data);
+    const started = await requireOk(await send('POST', `${repoPath}/blobs/uploads/`, Buffer.alloc(0)), 'Starting the upload');
+    const location = started.headers.get('location');
+    if (!location) throw new Error('The registry did not say where to upload.');
+    const url = new URL(location, `${origin}${repoPath}/blobs/uploads/`);
+    // Uploads carry the docker login, so never follow the registry to another host.
+    if (url.origin !== origin) throw new Error('The registry asked to upload to a different host, so the upload was stopped.');
+    url.searchParams.set('digest', digest);
+    await requireOk(await send('PUT', url.pathname + url.search, data, 'application/octet-stream'), 'Uploading');
+    return { digest, size: data.length };
+  };
+
+  const emptyTar = Buffer.alloc(1024);
+  const config = Buffer.from(JSON.stringify({
+    architecture: 'amd64',
+    os: 'linux',
+    config: {},
+    rootfs: { type: 'layers', diff_ids: [sha256(emptyTar)] },
+    history: [{ created_by: 'FS Repo Manager placeholder' }],
+  }));
+  const configBlob = await uploadBlob(config);
+  const layerBlob = await uploadBlob(zlib.gzipSync(emptyTar));
+
+  const mediaType = 'application/vnd.docker.distribution.manifest.v2+json';
+  const manifest = Buffer.from(JSON.stringify({
+    schemaVersion: 2,
+    mediaType,
+    config: { mediaType: 'application/vnd.docker.container.image.v1+json', ...configBlob },
+    layers: [{ mediaType: 'application/vnd.docker.image.rootfs.diff.tar.gzip', ...layerBlob }],
+  }));
+  await requireOk(
+    await send('PUT', `${repoPath}/manifests/${encodeURIComponent(tag)}`, manifest, mediaType),
+    'Saving the placeholder image'
+  );
 }

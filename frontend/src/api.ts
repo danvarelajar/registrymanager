@@ -202,14 +202,43 @@ export async function getCatalog(registryKey: string): Promise<Catalog> {
   return res.json();
 }
 
-export async function addRepository(registryKey: string, repository: string): Promise<string> {
+export type AddRepositoryResult = {
+  /** Full repository name, including the namespace. */
+  repository: string;
+  /** False when it does not exist or this docker login cannot read it. OCIR does not say which. */
+  found: boolean;
+};
+
+export async function addRepository(registryKey: string, repository: string): Promise<AddRepositoryResult> {
   const res = await fetch(`${API}/registry/${encodeURIComponent(registryKey)}/repositories`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ repository }),
   });
-  if (!res.ok) throw new Error(await errorFromResponse(res, 'Failed to add repository'));
-  return (await res.json()).repository;
+  const body = await res.json().catch(() => ({}));
+  if (res.ok) return { repository: body.repository, found: true };
+  if (body.code === 'REPOSITORY_NOT_FOUND') return { repository: body.repository, found: false };
+  throw new Error(body.error || 'Failed to add repository');
+}
+
+export type CreateRepositoryResult = {
+  repository: string;
+  /** False when it turned out to exist already and nothing was pushed. */
+  created: boolean;
+  verified: boolean;
+  /** Tag of the placeholder image left in the repository, if any. */
+  placeholder: string | null;
+};
+
+/** Pass the full name returned by addRepository, after the user has confirmed it. */
+export async function createRepository(registryKey: string, repository: string): Promise<CreateRepositoryResult> {
+  const res = await fetch(`${API}/registry/${encodeURIComponent(registryKey)}/repositories/create`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repository, confirm: repository }),
+  });
+  if (!res.ok) throw new Error(await errorFromResponse(res, 'Failed to create repository'));
+  return res.json();
 }
 
 export async function getTags(

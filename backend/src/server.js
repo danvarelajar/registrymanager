@@ -13,7 +13,7 @@ import { imageDestination, isOcirHost, resolveDockerAuth, dockerConfigPath } fro
 import { logger, hintFor } from './logger.js';
 import { runDiagnostics } from './diagnostics.js';
 import { mapLimit } from './map-limit.js';
-import { RequestError, addRepository, deleteImage, inspectImage, listRepositories } from './registry-manage.js';
+import { RequestError, addRepository, createRepository, deleteImage, inspectImage, listRepositories } from './registry-manage.js';
 import { WATCH_FOLDER, PORT } from './config.js';
 
 const app = express();
@@ -363,7 +363,11 @@ app.post('/api/registry/check', async (req, res) => {
 // --- Registry (repositories, tags, delete image) ---
 function sendRegistryError(res, err, message) {
   logger.warn('registry', message, { error: err });
-  res.status(err instanceof RequestError ? err.statusCode : 500).json({ error: err.message });
+  const known = err instanceof RequestError;
+  res.status(known ? err.statusCode : 500).json({
+    error: err.message,
+    ...(known && err.code ? { code: err.code, repository: err.repository } : {}),
+  });
 }
 
 app.get('/api/registry/:key/catalog', async (req, res) => {
@@ -379,6 +383,21 @@ app.post('/api/registry/:key/repositories', async (req, res) => {
     res.status(201).json({ repository: await addRepository(req.params.key, req.body?.repository) });
   } catch (err) {
     sendRegistryError(res, err, `Adding a repository failed on ${registryLabel(req.params.key)}`);
+  }
+});
+
+// Separate from adding, so a typo in the add field can never create anything. `confirm` must be
+// the full repository name shown to the user.
+app.post('/api/registry/:key/repositories/create', async (req, res) => {
+  const { repository, confirm } = req.body || {};
+  if (typeof repository !== 'string' || typeof confirm !== 'string' || !repository || !confirm) {
+    return res.status(400).json({ error: 'repository and confirm required' });
+  }
+  try {
+    const result = await createRepository(req.params.key, { repository, confirm });
+    res.status(result.created ? 201 : 200).json(result);
+  } catch (err) {
+    sendRegistryError(res, err, `Creating ${repository} failed on ${registryLabel(req.params.key)}`);
   }
 });
 

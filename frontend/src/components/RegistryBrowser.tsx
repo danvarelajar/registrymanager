@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { addRepository, deleteImage, getCatalog, getConfig, getTags, inspectImage } from '../api';
+import { addRepository, createRepository, deleteImage, getCatalog, getConfig, getTags, inspectImage } from '../api';
 import type { Catalog, Registry, RegistryImage } from '../api';
+
+type PendingCreate = {
+  registry: Registry;
+  repo: string;
+};
 
 type PendingDelete = {
   registry: Registry;
@@ -28,6 +33,8 @@ export function RegistryBrowser() {
   const [checkingTag, setCheckingTag] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingDelete | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [pendingCreate, setPendingCreate] = useState<PendingCreate | null>(null);
+  const [creating, setCreating] = useState(false);
 
   // What is on screen now, so a slow response for something else is ignored.
   const view = useRef({ registry: selected, repo: expandedRepo });
@@ -91,6 +98,14 @@ export function RegistryBrowser() {
     setAddedRepo(null);
   }, [addedRepo]);
 
+  /** Put a repository in the list, then open it and scroll to it. */
+  const revealRepo = (registryId: string, repo: string) => {
+    setCatalog((c) => c && { ...c, repositories: [...new Set([...c.repositories, repo])].sort() });
+    setNewRepo('');
+    showRepo(registryId, repo);
+    setAddedRepo(repo);
+  };
+
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selected || !newRepo.trim()) return;
@@ -99,17 +114,45 @@ export function RegistryBrowser() {
     setError(null);
     setNotice(null);
     try {
-      const repo = await addRepository(registryId, newRepo);
+      const { repository: repo, found } = await addRepository(registryId, newRepo);
       if (view.current.registry !== registryId) return;
-      setCatalog((c) => c && { ...c, repositories: [...new Set([...c.repositories, repo])].sort() });
-      setNewRepo('');
+      if (!found) {
+        const registry = registries.find((r) => r.id === registryId);
+        if (registry) setPendingCreate({ registry, repo });
+        return;
+      }
       setNotice(catalog?.repositories.includes(repo) ? `${repo} is already in the list.` : `Added ${repo} to the list.`);
-      showRepo(registryId, repo);
-      setAddedRepo(repo);
+      revealRepo(registryId, repo);
     } catch (err) {
       if (view.current.registry === registryId) setError(messageOf(err, 'Failed to add repository'));
     } finally {
       setAdding(false);
+    }
+  };
+
+  const confirmCreate = async () => {
+    if (!pendingCreate) return;
+    const { registry, repo } = pendingCreate;
+    setCreating(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await createRepository(registry.id, repo);
+      if (!result.created) {
+        setNotice(`${result.repository} already exists, so nothing was created. It's now in the list.`);
+      } else if (result.verified) {
+        setNotice(`Created ${result.repository}. It contains the placeholder image ${result.placeholder}.`);
+      } else {
+        setNotice(
+          `${result.repository} was added to the list, but creating it could not be fully confirmed. Check the Logs tab.`
+        );
+      }
+      if (view.current.registry === registry.id) revealRepo(registry.id, result.repository);
+    } catch (e) {
+      setError(messageOf(e, 'Failed to create repository'));
+    } finally {
+      setCreating(false);
+      setPendingCreate(null);
     }
   };
 
@@ -192,11 +235,11 @@ export function RegistryBrowser() {
       {catalog?.partial && (
         <div className="space-y-3 rounded-xl border border-surface-800 bg-surface-900 p-4">
           <div>
-            <h3 className="text-sm font-medium text-surface-200">Add a missing repository</h3>
+            <h3 className="text-sm font-medium text-surface-200">Add or create a repository</h3>
             <p className="mt-1 text-sm text-slate-400">
               OCIR doesn't let this docker login list every repository, so the list below only has ones this app knows
-              from scans and pushes. If one is missing, enter its exact name. It must already exist in OCIR; this
-              doesn't create it.
+              from scans and pushes. To add another, enter its exact name. If it isn't found, you can choose to create
+              it.
             </p>
           </div>
           <form onSubmit={handleAdd} className="flex flex-wrap items-center gap-2">
@@ -275,6 +318,57 @@ export function RegistryBrowser() {
           </div>
         </div>
       ) : null}
+
+      {pendingCreate && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-surface-950/80 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-title"
+            className="max-h-full w-full max-w-lg overflow-y-auto rounded-2xl border border-surface-800 bg-surface-900 p-6 shadow-2xl"
+          >
+            <h3 id="create-title" className="text-lg font-semibold text-white">
+              Create this repository in {pendingCreate.registry.name}?
+            </h3>
+            <p className="mt-3 break-all rounded-lg border border-surface-800 bg-surface-950 p-3 font-mono text-sm text-surface-200">
+              {pendingCreate.repo}
+            </p>
+            <p className="mt-4 text-sm text-slate-300">
+              It wasn't found, or your docker login can't read it. Check the spelling before you continue. If you create
+              it:
+            </p>
+            <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-300">
+              <li>
+                The app uploads a tiny placeholder image, because a docker login can't create an empty repository. The
+                placeholder stays there until you delete it.
+              </li>
+              <li>OCIR creates it as private, in the root compartment, if your account and permissions allow it.</li>
+              <li>This app can't delete repositories. You'd need the Oracle Console to remove it.</li>
+            </ul>
+            <p className="mt-3 text-sm text-amber-200">
+              If it already exists but you can't read it, the placeholder may be added to it. It uses a unique tag, so it
+              won't replace an existing image.
+            </p>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                autoFocus
+                onClick={() => setPendingCreate(null)}
+                disabled={creating}
+                className="rounded-lg bg-surface-800 px-4 py-2 text-sm font-medium text-surface-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                Don't create
+              </button>
+              <button
+                onClick={confirmCreate}
+                disabled={creating}
+                className="rounded-lg bg-accent-600 px-4 py-2 text-sm font-medium text-white hover:bg-accent-500 disabled:opacity-50"
+              >
+                {creating ? 'Creating…' : 'Create repository'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {pending && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-surface-950/80 p-4 backdrop-blur-sm">
