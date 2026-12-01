@@ -5,4 +5,4 @@ node_modules
 .app.log
 *.log
 frontend/dist
-images/*.tar
+images/
