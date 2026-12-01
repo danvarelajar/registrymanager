@@ -202,7 +202,7 @@ export function RegistryBrowser() {
   const repos = catalog?.repositories ?? [];
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-3xl space-y-6">
       <h2 className="text-lg font-semibold text-white">Registry browser</h2>
 
       <div className="flex flex-wrap gap-2">
@@ -268,7 +268,7 @@ export function RegistryBrowser() {
         </div>
       ) : catalog ? (
         <div className="overflow-hidden rounded-xl border border-surface-800 bg-surface-900">
-          <div className="max-h-[60vh] overflow-y-auto">
+          <div className="max-h-[60vh] overflow-y-auto [color-scheme:dark]">
             {repos.length === 0 ? (
               <div className="px-6 py-12 text-center text-slate-400">No repositories found.</div>
             ) : (
@@ -278,32 +278,57 @@ export function RegistryBrowser() {
                     <button
                       onClick={() => toggleRepo(repo)}
                       aria-expanded={expandedRepo === repo}
-                      className="flex w-full items-center justify-between px-6 py-4 text-left hover:bg-surface-800/50"
+                      className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left hover:bg-surface-800/50"
                     >
-                      <span className="font-mono text-sm text-surface-200">{repo}</span>
-                      <span className="text-slate-500">{expandedRepo === repo ? '▼' : '▶'}</span>
+                      <svg
+                        viewBox="0 0 16 16"
+                        aria-hidden="true"
+                        className={`h-3.5 w-3.5 shrink-0 fill-none stroke-current text-slate-500 transition-transform ${
+                          expandedRepo === repo ? 'rotate-90' : ''
+                        }`}
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M6 3.5 10.5 8 6 12.5" />
+                      </svg>
+                      <RepoName repo={repo} namespace={catalog.namespace} />
                     </button>
                     {expandedRepo === repo && (
-                      <div className="border-t border-surface-800 bg-surface-950/50 px-6 py-4">
+                      <div className="pb-4 pl-10 pr-4 pt-1">
                         {tags === null ? (
                           <p className="text-sm text-slate-400">{error ? 'Tags unavailable' : 'Loading tags…'}</p>
                         ) : tags.length === 0 ? (
                           <p className="text-sm text-slate-400">No tags</p>
                         ) : (
-                          <ul className="space-y-2">
+                          <ul className="flex flex-wrap gap-2">
                             {tags.map((tag) => (
                               <li
                                 key={tag}
-                                className="flex items-center justify-between gap-3 rounded bg-surface-800 px-3 py-1.5"
+                                className="inline-flex max-w-full items-center gap-1 rounded-md border border-slate-700 bg-surface-800/60 py-0.5 pl-2.5 pr-0.5"
                               >
-                                <span className="break-all font-mono text-sm text-surface-200">{tag}</span>
+                                <span className="min-w-0 break-all font-mono text-xs text-surface-200">{tag}</span>
                                 <button
                                   onClick={() => askDelete(repo, tag)}
                                   disabled={checkingTag !== null}
                                   aria-label={`Delete ${tag}`}
-                                  className="shrink-0 rounded px-2 py-1 text-sm text-red-300 hover:bg-red-500/20 disabled:opacity-50"
+                                  title={`Delete ${tag}`}
+                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-red-500/20 hover:text-red-300 disabled:opacity-50"
                                 >
-                                  {checkingTag === tag ? 'Checking…' : 'Delete'}
+                                  {checkingTag === tag ? (
+                                    <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-500 border-t-transparent" />
+                                  ) : (
+                                    <svg
+                                      viewBox="0 0 16 16"
+                                      aria-hidden="true"
+                                      className="h-3.5 w-3.5 fill-none stroke-current"
+                                      strokeWidth="1.5"
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                    >
+                                      <path d="M2.5 4.5h11M6 4.5V2.5h4v2M4 4.5l.6 9h6.8l.6-9M6.75 7v4M9.25 7v4" />
+                                    </svg>
+                                  )}
                                 </button>
                               </li>
                             ))}
@@ -419,5 +444,18 @@ export function RegistryBrowser() {
         </div>
       )}
     </div>
+  );
+}
+
+/** Dims the namespace, which is the same for every OCIR repository, so the name stands out. */
+function RepoName({ repo, namespace }: { repo: string; namespace?: string }) {
+  const prefix = namespace && repo.startsWith(`${namespace}/`) ? `${namespace}/` : '';
+  return (
+    <span className="min-w-0 break-words font-mono text-sm text-surface-200">
+      {prefix && <span className="text-slate-500">{prefix}</span>}
+      {/* On narrow screens, wrap after the namespace rather than in the middle of the name. */}
+      <wbr />
+      {repo.slice(prefix.length)}
+    </span>
   );
 }
