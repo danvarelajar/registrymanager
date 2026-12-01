@@ -94,7 +94,7 @@ export function RegistryBrowser() {
   // Bring a repository that was just added into view once its row exists.
   useEffect(() => {
     if (!addedRepo) return;
-    document.getElementById(`repo-${addedRepo}`)?.scrollIntoView({ block: 'nearest' });
+    document.getElementById(`repo-${addedRepo}`)?.scrollIntoView({ block: 'center' });
     setAddedRepo(null);
   }, [addedRepo]);
 
@@ -221,14 +221,25 @@ export function RegistryBrowser() {
         ))}
       </div>
 
-      {error && (
-        <div role="alert" className="break-words rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div role="status" className="break-words rounded-lg border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-sm text-sky-200">
-          {notice}
+      {/* Stays in view, because the list can be longer than the screen. */}
+      {(error || notice) && (
+        <div className="sticky top-4 z-10 space-y-2 rounded-lg bg-surface-950">
+          {error && (
+            <div
+              role="alert"
+              className="break-words rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200"
+            >
+              {error}
+            </div>
+          )}
+          {notice && (
+            <div
+              role="status"
+              className="break-words rounded-lg border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-sm text-sky-200"
+            >
+              {notice}
+            </div>
+          )}
         </div>
       )}
 
@@ -268,79 +279,77 @@ export function RegistryBrowser() {
         </div>
       ) : catalog ? (
         <div className="overflow-hidden rounded-xl border border-surface-800 bg-surface-900">
-          <div className="max-h-[60vh] overflow-y-auto [color-scheme:dark]">
-            {repos.length === 0 ? (
-              <div className="px-6 py-12 text-center text-slate-400">No repositories found.</div>
-            ) : (
-              <div className="divide-y divide-surface-800">
-                {repos.map((repo) => (
-                  <div key={repo} id={`repo-${repo}`}>
-                    <button
-                      onClick={() => toggleRepo(repo)}
-                      aria-expanded={expandedRepo === repo}
-                      className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left hover:bg-surface-800/50"
+          {repos.length === 0 ? (
+            <div className="px-6 py-12 text-center text-slate-400">No repositories found.</div>
+          ) : (
+            <div className="divide-y divide-surface-800">
+              {repos.map((repo) => (
+                <div key={repo} id={`repo-${repo}`}>
+                  <button
+                    onClick={() => toggleRepo(repo)}
+                    aria-expanded={expandedRepo === repo}
+                    className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left hover:bg-surface-800/50"
+                  >
+                    <svg
+                      viewBox="0 0 16 16"
+                      aria-hidden="true"
+                      className={`h-3.5 w-3.5 shrink-0 fill-none stroke-current text-slate-500 transition-transform ${
+                        expandedRepo === repo ? 'rotate-90' : ''
+                      }`}
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
                     >
-                      <svg
-                        viewBox="0 0 16 16"
-                        aria-hidden="true"
-                        className={`h-3.5 w-3.5 shrink-0 fill-none stroke-current text-slate-500 transition-transform ${
-                          expandedRepo === repo ? 'rotate-90' : ''
-                        }`}
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path d="M6 3.5 10.5 8 6 12.5" />
-                      </svg>
-                      <RepoName repo={repo} namespace={catalog.namespace} />
-                    </button>
-                    {expandedRepo === repo && (
-                      <div className="pb-4 pl-10 pr-4 pt-1">
-                        {tags === null ? (
-                          <p className="text-sm text-slate-400">{error ? 'Tags unavailable' : 'Loading tags…'}</p>
-                        ) : tags.length === 0 ? (
-                          <p className="text-sm text-slate-400">No tags</p>
-                        ) : (
-                          <ul className="flex flex-wrap gap-2">
-                            {tags.map((tag) => (
-                              <li
-                                key={tag}
-                                className="inline-flex max-w-full items-center gap-1 rounded-md border border-slate-700 bg-surface-800/60 py-0.5 pl-2.5 pr-0.5"
+                      <path d="M6 3.5 10.5 8 6 12.5" />
+                    </svg>
+                    <RepoName repo={repo} namespace={catalog.namespace} />
+                  </button>
+                  {expandedRepo === repo && (
+                    <div className="pb-4 pl-10 pr-4 pt-1">
+                      {tags === null ? (
+                        <p className="text-sm text-slate-400">{error ? 'Tags unavailable' : 'Loading tags…'}</p>
+                      ) : tags.length === 0 ? (
+                        <p className="text-sm text-slate-400">No tags</p>
+                      ) : (
+                        <ul className="flex flex-wrap gap-2">
+                          {tags.map((tag) => (
+                            <li
+                              key={tag}
+                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-slate-700 bg-surface-800/60 py-0.5 pl-2.5 pr-0.5"
+                            >
+                              <span className="min-w-0 break-all font-mono text-xs text-surface-200">{tag}</span>
+                              <button
+                                onClick={() => askDelete(repo, tag)}
+                                disabled={checkingTag !== null}
+                                aria-label={`Delete ${tag}`}
+                                title={`Delete ${tag}`}
+                                className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-red-500/20 hover:text-red-300 disabled:opacity-50"
                               >
-                                <span className="min-w-0 break-all font-mono text-xs text-surface-200">{tag}</span>
-                                <button
-                                  onClick={() => askDelete(repo, tag)}
-                                  disabled={checkingTag !== null}
-                                  aria-label={`Delete ${tag}`}
-                                  title={`Delete ${tag}`}
-                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-red-500/20 hover:text-red-300 disabled:opacity-50"
-                                >
-                                  {checkingTag === tag ? (
-                                    <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-500 border-t-transparent" />
-                                  ) : (
-                                    <svg
-                                      viewBox="0 0 16 16"
-                                      aria-hidden="true"
-                                      className="h-3.5 w-3.5 fill-none stroke-current"
-                                      strokeWidth="1.5"
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                    >
-                                      <path d="M2.5 4.5h11M6 4.5V2.5h4v2M4 4.5l.6 9h6.8l.6-9M6.75 7v4M9.25 7v4" />
-                                    </svg>
-                                  )}
-                                </button>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+                                {checkingTag === tag ? (
+                                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-500 border-t-transparent" />
+                                ) : (
+                                  <svg
+                                    viewBox="0 0 16 16"
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5 fill-none stroke-current"
+                                    strokeWidth="1.5"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  >
+                                    <path d="M2.5 4.5h11M6 4.5V2.5h4v2M4 4.5l.6 9h6.8l.6-9M6.75 7v4M9.25 7v4" />
+                                  </svg>
+                                )}
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       ) : null}
 
